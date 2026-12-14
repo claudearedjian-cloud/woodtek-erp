@@ -3,13 +3,14 @@
 import { useMemo, useState } from "react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-import { FileDown, Eye, FileText, Download, Printer, AlertTriangle, CheckCircle2, X } from "lucide-react";
+import { FileDown, Eye, FileText, Download, Printer, AlertTriangle, CheckCircle2, X, Upload, DatabaseBackup } from "lucide-react";
 
 interface Props {
   assets: any[];
   locations: string[];
   currentUser: any;
   assetTypes: string[];
+  onChanged?: () => void | Promise<void>;
 }
 
 function downloadBlob(content: string, filename: string, mime: string) {
@@ -37,7 +38,7 @@ function toCsv(rows: (string | number)[][]) {
     .join("\r\n");
 }
 
-export default function CmmsReportsView({ assets = [], locations = [], currentUser, assetTypes = [] }: Props) {
+export default function CmmsReportsView({ assets = [], locations = [], currentUser, assetTypes = [], onChanged }: Props) {
   const [locationFilter, setLocationFilter] = useState("All Locations");
   const [typeFilter, setTypeFilter] = useState("All Machine Types");
   const [yearFilter, setYearFilter] = useState("All Production Years");
@@ -46,6 +47,10 @@ export default function CmmsReportsView({ assets = [], locations = [], currentUs
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferPackage, setTransferPackage] = useState<any>(null);
+  const [transferFileName, setTransferFileName] = useState("");
+  const [transferResult, setTransferResult] = useState<any>(null);
 
   const years = useMemo(() => {
     const set = new Set<string>();
@@ -71,6 +76,85 @@ export default function CmmsReportsView({ assets = [], locations = [], currentUs
   const flash = (msg: string) => {
     setNotice(msg);
     setTimeout(() => setNotice(""), 4000);
+  };
+
+  const canTransfer = currentUser?.role === "Manager" || currentUser?.role === "Technician";
+
+  const exportTransferPackage = async () => {
+    setTransferBusy(true);
+    setError("");
+    setTransferResult(null);
+    try {
+      const response = await fetch("/api/cmms/transfer", { cache: "no-store" });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || `Export failed (${response.status}).`);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `woodtek-cmms-transfer-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      flash(`CMMS transfer package exported with ${assets.length} asset(s).`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not export CMMS transfer package.");
+    } finally {
+      setTransferBusy(false);
+    }
+  };
+
+  const selectTransferFile = async (file?: File) => {
+    setTransferPackage(null);
+    setTransferFileName("");
+    setTransferResult(null);
+    setError("");
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setError("Transfer files must be 50 MB or smaller.");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (parsed?.format !== "woodtek-cmms-transfer" || parsed?.version !== 1 || !Array.isArray(parsed.assets) || !Array.isArray(parsed.maintenanceLogs)) {
+        throw new Error("That file is not a supported Woodtek CMMS transfer package.");
+      }
+      setTransferPackage(parsed);
+      setTransferFileName(file.name);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not read the selected transfer package.");
+    }
+  };
+
+  const importTransferPackage = async () => {
+    if (!transferPackage) return;
+    const exportedAt = transferPackage.exportedAt ? new Date(transferPackage.exportedAt).toLocaleString() : "an unknown date";
+    if (!confirm(`Import ${transferPackage.assets.length} asset(s) and ${transferPackage.maintenanceLogs.length} maintenance record(s) from “${transferFileName}” (exported ${exportedAt})? Existing asset tags will be skipped, never overwritten. The import will not replace other FS200 data.`)) return;
+    setTransferBusy(true);
+    setError("");
+    setNotice("");
+    setTransferResult(null);
+    try {
+      const response = await fetch("/api/cmms/transfer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(transferPackage),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || `Import failed (${response.status}).`);
+      setTransferResult(result);
+      await onChanged?.();
+      setTransferPackage(null);
+      setTransferFileName("");
+      flash(`Imported ${result.importedAssets} asset(s) and ${result.importedMaintenanceLogs} maintenance record(s).`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not import CMMS transfer package.");
+    } finally {
+      setTransferBusy(false);
+    }
   };
 
   const compileFleetPreview = () => {
@@ -236,6 +320,34 @@ export default function CmmsReportsView({ assets = [], locations = [], currentUs
             </span>
             <button onClick={() => { setError(""); setNotice(""); }} className="rounded-lg p-1 hover:bg-white/10"><X className="h-4 w-4" /></button>
           </div>
+        )}
+
+        {canTransfer && (
+          <section className="mt-5 rounded-xl border border-blue-500/30 bg-blue-500/5 p-4">
+            <h3 className="flex items-center gap-2 text-sm font-black text-white"><DatabaseBackup className="h-4 w-4 text-blue-300" /> Transfer CMMS records between PCs</h3>
+            <p className="mt-1.5 max-w-4xl text-xs leading-relaxed text-slate-400">
+              Export a complete JSON package on VMware, copy that file to FS200, then select it here and import. This copies plant asset details, images, telemetry, CMMS type/location/event lists, and maintenance history; it does not remove the VMware records or replace other FS200 data. Duplicate asset tags are skipped, not overwritten. Machine links match by machine code; technician attribution matches by user email. Unmatched links remain unlinked and are reported after import.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => void exportTransferPackage()} disabled={transferBusy} className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-bold text-slate-200 hover:border-blue-400 disabled:opacity-50">
+                {transferBusy ? <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-500 border-t-blue-300" /> : <Download className="h-4 w-4" />} Export CMMS Transfer File
+              </button>
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-bold text-slate-200 hover:border-blue-400">
+                <Upload className="h-4 w-4" /> Choose transfer file
+                <input type="file" accept=".json,application/json" disabled={transferBusy} onChange={(event) => { void selectTransferFile(event.target.files?.[0]); event.currentTarget.value = ""; }} className="sr-only" />
+              </label>
+              {transferPackage && <span className="text-xs text-slate-300">{transferFileName}: {transferPackage.assets.length} asset(s), {transferPackage.maintenanceLogs.length} maintenance record(s)</span>}
+              {transferPackage && <button type="button" onClick={() => void importTransferPackage()} disabled={transferBusy} className="flex items-center gap-2 rounded-lg bg-blue-500 px-3 py-2 text-xs font-black text-slate-950 hover:bg-blue-400 disabled:opacity-50"><Upload className="h-4 w-4" /> Import missing records</button>}
+            </div>
+            {transferResult && <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-100">
+              <p className="font-bold">Transfer complete: {transferResult.importedAssets} asset(s) and {transferResult.importedMaintenanceLogs} maintenance record(s) imported.</p>
+              {transferResult.skippedExistingAssets > 0 && <p className="mt-1">{transferResult.skippedExistingAssets} asset(s) with tags already on this PC were skipped with their logs; existing records were not changed.</p>}
+              {transferResult.assetsWithUnmatchedMachineLinks > 0 && <p className="mt-1">Could not match production-machine code(s): {transferResult.unmatchedMachineCodes.join(", ")}. Those assets were imported without a machine link; link them after confirming the correct workstation on this PC.</p>}
+              {transferResult.maintenanceTechniciansWithoutEmailMatch?.length > 0 && <p className="mt-1">Technician attribution could not be matched for: {transferResult.maintenanceTechniciansWithoutEmailMatch.join(", ")}. The maintenance records were imported without a technician attached.</p>}
+              {transferResult.skippedExistingAssets === 0 && transferResult.assetsWithUnmatchedMachineLinks === 0 && transferResult.maintenanceTechniciansWithoutEmailMatch?.length === 0 && <p className="mt-1">No duplicate assets or unmatched links were found.</p>}
+            </div>}
+            <p className="mt-2 text-[10px] text-slate-500">CMMS configuration lists are merged without removing FS200 options. Maximum transfer file size: 50 MB.</p>
+          </section>
         )}
 
         <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
