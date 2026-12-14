@@ -383,7 +383,7 @@ export default function CmmsView({ currentUser, machines = [], searchQuery = "" 
       {subTab === "power" && <PowerGeneratorsView currentUser={currentUser} onChanged={() => fetchAll(true)} />}
 
       {/* ---------------- REPORTS ---------------- */}
-      {subTab === "reports" && <CmmsReportsView assets={allAssets} locations={sites} currentUser={currentUser} assetTypes={assetTypes} />}
+      {subTab === "reports" && <CmmsReportsView assets={allAssets} locations={sites} currentUser={currentUser} assetTypes={assetTypes} onChanged={() => fetchAll(true)} />}
 
       {/* ---------------- APP SETTINGS ---------------- */}
       {subTab === "settings" && (
